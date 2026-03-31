@@ -88,13 +88,7 @@ PupilDistance = math.dist(OrigPupilLeft, OrigPupilRight)
 
 ---
 
-### 3. 主程式執行
-```bash
-python main.py
-```
-執行後畫面將立即顯示幾種過程的成果視窗，分別展現原始照片以及進行對齊後瞳孔的檢測成果圖。
-> 💡 註解：如果想要停止程式，可以在終端機內按下 `Ctrl+C` 或是選取影像視窗後按下 `ESC` 鍵。
 
-## 📊 展示成果
+## 展示成果
 
 ![成果展示](./img/成果展示.png)
