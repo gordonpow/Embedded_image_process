@@ -57,10 +57,10 @@ def FindPupils():
     Angle = math.degrees(math.atan2(DeltaY, DeltaX))
 
     # 進行 Perspective Transform (透視轉換)，將傾斜的雙眼區域拉平至特定矩形
-    # 這裡我們取一個人臉的包圍框，稍微旋轉
-    # 建立原圖中涵蓋雙眼周圍的四個多邊形頂點
-    RectWidth = int(np.linalg.norm((DeltaX, DeltaY))) * 2
-    RectHeight = int(RectWidth * 0.4)
+    # 建立原圖中緊緊涵蓋雙眼周圍的多邊形頂點，避免切到過多太陽穴陰影與眉毛
+    EyeDist = np.linalg.norm((DeltaX, DeltaY))
+    RectWidth = int(EyeDist * 1.5)  # 左右各延伸 0.75 倍眼距 (恰好包涵眼角)
+    RectHeight = int(EyeDist * 0.4) # 上下各延伸 0.2 倍眼距
     
     DstPts = np.array([
         [0, 0],
@@ -119,12 +119,13 @@ def FindPupils():
 
     # Hough Circle (霍夫圓變換) 尋找瞳孔
     # 我們在模糊過後的灰階圖上尋找圓形
+    # 為解決反光點使圓不完整的問題，將內部 Canny (param1) 適度放寬，亦將累加器置信度(param2)放寬
     Circles = cv2.HoughCircles(
         ImgBlur, 
         cv2.HOUGH_GRADIENT, 
         dp=1.2, 
-        minDist=15,
-        param1=50, 
+        minDist=RectWidth/4,
+        param1=100, 
         param2=12, 
         minRadius=2, 
         maxRadius=int(RectHeight/2)
@@ -140,17 +141,47 @@ def FindPupils():
         Circles = np.round(Circles[0, :]).astype("int")
         print(f"找到 {len(Circles)} 個潛在瞳孔候選。")
         
-        # cv2.HoughCircles 的結果是依據偵測強度(置信度)排序的
-        # 我們以此強度順序，將畫面分為左右兩半，各自找出最強的圓作為瞳孔
+        # cv2.HoughCircles 的結果原本是依據偵測強度(置信度)排序的
+        # 但在複雜背景下（如濃眉、眼袋），我們需要加上中心區域「愈黑愈好」的條件
+        LeftCandidates = []
+        RightCandidates = []
+
         for c in Circles:
-            # 判斷圓心 X 座標是否在畫面左半邊 (左眼區域) 或右半邊 (右眼區域)
-            if c[0] < RectWidth / 2 and LeftPupil is None:
-                LeftPupil = c
-            elif c[0] >= RectWidth / 2 and RightPupil is None:
-                RightPupil = c
+            # Y 座標不能偏離眼睛水平基準線太遠 (避免抓到眉毛或眼袋上沿)
+            if abs(c[1] - RectHeight / 2) > RectHeight * 0.3:
+                continue
                 
-            if LeftPupil is not None and RightPupil is not None:
-                break
+            # 半徑不應過大 (避免抓到整個眼框的陰影)
+            if c[2] > RectHeight * 0.35:
+                continue
+
+            # 取得中心座標，並算出包含中心 5x5 的平均亮度
+            x, y = int(c[0]), int(c[1])
+            ymin = max(0, y - 2)
+            ymax = min(RectHeight, y + 2)
+            xmin = max(0, x - 2)
+            xmax = min(RectWidth, x + 2)
+            
+            # 使用原先對齊後的灰階圖 (AlignedGray)，數值越低代表越黑
+            if ymin < ymax and xmin < xmax:
+                Brightness = np.mean(AlignedGray[ymin:ymax, xmin:xmax])
+            else:
+                Brightness = 255 # 如果發生越界，給予最高亮度避免被選中
+
+            # 判斷圓心 X 座標是否在畫面左半邊或右半邊
+            if x < RectWidth / 2:
+                LeftCandidates.append((c, Brightness))
+            else:
+                RightCandidates.append((c, Brightness))
+                
+        # 從左與右候選群組中，挑選「中心最暗」的那個圓作為最終瞳孔
+        if len(LeftCandidates) > 0:
+            LeftCandidates.sort(key=lambda item: item[1])
+            LeftPupil = LeftCandidates[0][0]
+            
+        if len(RightCandidates) > 0:
+            RightCandidates.sort(key=lambda item: item[1])
+            RightPupil = RightCandidates[0][0]
     else:
         print("Hough 變換沒有找到特徵圓。")
 
@@ -160,6 +191,22 @@ def FindPupils():
         RightPupil = [int(RectWidth * 0.75), int(RectHeight / 2), 10]
 
     if LeftPupil is not None and RightPupil is not None:
+        # 微調：利用 Hough 找出的圓大致位置，在範圍內尋找「最暗的單一像素」
+        # 因為不論霍夫外框怎麼抓，真正的瞳孔中心永遠都是該區域最深的黑點！
+        def RefinePupil(p):
+            x, y, r = int(p[0]), int(p[1]), int(p[2])
+            ymin, ymax = max(0, y - r), min(RectHeight, y + r)
+            xmin, xmax = max(0, x - r), min(RectWidth, x + r)
+            roi = AlignedGray[ymin:ymax, xmin:xmax]
+            if roi.size > 0:
+                # minMaxLoc 回傳 (minVal, maxVal, minLoc, maxLoc)
+                _, _, min_loc, _ = cv2.minMaxLoc(roi)
+                return [xmin + min_loc[0], ymin + min_loc[1], r]
+            return p
+
+        LeftPupil = RefinePupil(LeftPupil)
+        RightPupil = RefinePupil(RightPupil)
+
         # 在透視變換圖上畫圓 (瞳孔與圓心)
         for (px, py, pr) in [LeftPupil, RightPupil]:
             cv2.circle(ImgResult, (px, py), pr, (0, 255, 255), 2) # 黃色瞳孔輪廓
@@ -194,7 +241,17 @@ def FindPupils():
 
     cv2.imshow('08 - Aligned Result', ImgResult)
     cv2.imshow('09 - Final Result (Pupil Detection)', ImgOriginalResult)
-    cv2.waitKey(0)
+    
+    print("您可以在終端機按下 Ctrl+C 或在影像視窗內按下 ESC 鍵來退出程式。")
+    try:
+        while True:
+            # 每次暫停 100 毫秒，允許 Python 主執行緒接收 Ctrl+C 信號
+            if cv2.waitKey(100) & 0xFF == 27:
+                break
+    except KeyboardInterrupt:
+        # 捕捉到終端機 Ctrl+C 時，安靜地跳出迴圈
+        pass
+
     cv2.destroyAllWindows()
 
 if __name__ == '__main__':
